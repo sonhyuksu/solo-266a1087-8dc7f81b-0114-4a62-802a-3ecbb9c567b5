@@ -44,6 +44,17 @@
         overflow: auto; font-size: 12px; max-height: 320px; }
   .err-text { color: #b91c1c; font-size: 13px; margin-top: 8px; min-height: 1em; }
   .hidden { display: none !important; }
+  .state { display: inline-block; padding: 2px 10px; border-radius: 999px;
+           font-size: 12px; font-weight: 600; }
+  .state.closed    { background: #d1fae5; color: #047857; }
+  .state.open      { background: #fee2e2; color: #b91c1c; }
+  .state.half_open { background: #fef3c7; color: #b45309; }
+  table.list { border-collapse: collapse; width: 100%; margin-top: 10px; font-size: 13px; }
+  table.list th, table.list td { text-align: left; padding: 5px 8px;
+          border-bottom: 1px solid #eef2f7; white-space: nowrap; }
+  table.list th { color: #6b7280; font-weight: 600; }
+  code { background: #eef2f7; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  .big { font-size: 18px; font-weight: 600; }
 </style>
 </head>
 <body>
@@ -51,7 +62,8 @@
   <h1>请求日志时间线整理</h1>
   <p class="muted">上传一份乱序的请求日志 CSV，按 UTC 毫秒时间戳排序（同一毫秒的记录沿用原顺序）。
      排序与归并均为外存算法：内存中同时保留的记录条数、工作文件总字节数都不超过下面设的限制；
-     待发布的结果也算工作文件，原始 CSV 单独存放不计入。整份排完才开放下载。</p>
+     待发布的结果也算工作文件，原始 CSV 单独存放不计入。整份排完才开放下载。
+     排完后可在时间线上离线回放熔断参数。</p>
 
   <div class="card" id="status-card">
     <h2>任务状态 <span id="badge" class="badge">空闲</span></h2>
@@ -105,8 +117,43 @@
     <pre id="preview">加载中…</pre>
   </div>
 
+  <div class="card hidden" id="replay-card">
+    <h2>4. 离线回放（熔断试算）</h2>
+    <p class="muted">读取当前按 <code>timestamp_ms</code> 排好的时间线（需含
+       <code>request_id</code>、<code>duration_ms</code>（正整数）、<code>timed_out</code>（0/1）列）。
+       以 <code>timestamp_ms</code> 为发起时刻，<code>duration_ms</code> 后完成；同一毫秒先完成、再发起。
+       连续超时达到阈值即熔断，冷却期满只放行首个请求作试探：成功恢复放行，超时重新冷却。
+       只有已放行、且发起后未跨过状态切换的请求，完成时才影响熔断。
+       待完成请求的完成事件走外存排序，内存中记录条数不超过排序所用的上限。回放不影响已排好的时间线，随时可下载。</p>
+    <form id="replay-form">
+      <div class="row">
+        <label>连续超时阈值（次）<input type="text" name="timeout_threshold" value="5" size="10"></label>
+        <label>冷却毫秒数<input type="text" name="cooldown_ms" value="30000" size="10"></label>
+        <button type="submit" id="replay-btn">开始回放</button>
+        <span class="muted" id="replay-running" hidden>回放进行中…</span>
+      </div>
+    </form>
+    <div class="err-text" id="replay-error"></div>
+
+    <div id="replay-result" class="hidden">
+      <table class="kv">
+        <tr><td>本次参数</td><td id="rp-params">—</td></tr>
+        <tr><td>请求总数 / 放行</td><td id="rp-total">—</td></tr>
+        <tr><td>全程拦截数</td><td id="rp-blocked" class="big">—</td></tr>
+        <tr><td>状态切换次数</td><td id="rp-switches">—</td></tr>
+      </table>
+      <h2 style="margin-top:16px">最早的状态切换（按时间先后，最多 20 次）</h2>
+      <table class="list">
+        <thead><tr><th>#</th><th>时刻（UTC 毫秒）</th><th>状态</th><th>触发请求号</th></tr></thead>
+        <tbody id="rp-switch-rows"></tbody>
+      </table>
+      <p class="muted" id="rp-switch-note"></p>
+    </div>
+  </div>
+
   <div class="card hidden" id="reset-card">
-    <form id="reset-form"><button type="submit" class="danger">中止 / 重置（清空上传区与工作区）</button></form>
+    <form id="reset-form"><button type="submit" class="danger">中止 / 重置（清空上传区、工作区与回放结果）</button></form>
+    <p class="muted">重置或上传新文件后，之前发起的回放即使稍后才算完，结果也不会再显示。</p>
   </div>
 </main>
 
@@ -115,6 +162,13 @@ const $ = id => document.getElementById(id);
 const STATUS_NAMES = {idle:"空闲", running:"排序中", paused:"已暂停（空间不足）",
                       done:"完成", error:"出错"};
 const PHASE_NAMES = {split:"读取分块", merge:"归并分段", done:"完成"};
+const STATE_NAMES = {closed:"放行", open:"熔断", half_open:"试探"};
+const RW = {idle:"空闲", running:"回放中", done:"完成", error:"出错", aborted:"已中止"};
+
+// 当前在页面上展示的回放代次；重置 / 受理新上传后自增，
+// 晚到的旧回放结果（代次不符）一律丢弃。
+let shownGeneration = 0;
+let replayPollTimer = null;
 
 function human(n) {
   if (n === null || n === undefined) return "—";
@@ -123,6 +177,79 @@ function human(n) {
   return (i ? n.toFixed(1) : n) + " " + u[i];
 }
 function fmt(n) { return (n === null || n === undefined) ? "—" : n.toLocaleString("en-US"); }
+
+function clearReplayView() {
+  shownGeneration = 0;
+  $("replay-result").classList.add("hidden");
+  $("replay-error").textContent = "";
+  $("replay-running").hidden = true;
+  $("rp-switch-rows").innerHTML = "";
+}
+
+function renderReplay(s) {
+  if (!s || s.generation !== shownGeneration) return;   // 旧回放结果，丢弃
+  if (s.status === "running") {
+    $("replay-running").hidden = false;
+    $("replay-error").textContent = "";
+    return;
+  }
+  $("replay-running").hidden = true;
+  if (s.status === "error") {
+    $("replay-error").textContent = "回放失败：" + (s.message || "未知错误");
+    $("replay-result").classList.add("hidden");
+    return;
+  }
+  if (s.status !== "done" || !s.result) return;
+  const r = s.result;
+  $("replay-error").textContent = "";
+  $("rp-params").textContent =
+      `连续超时阈值 ${r.threshold} 次，冷却 ${r.cooldown_ms} ms，内存记录条数上限 ${fmt(r.memory_limit)} 条`;
+  $("rp-total").textContent = `${fmt(r.total_requests)} / ${fmt(r.admitted)}`;
+  $("rp-blocked").textContent = fmt(r.blocked) + " 个请求";
+  $("rp-switches").textContent = fmt(r.switch_count) + " 次";
+  const tbody = $("rp-switch-rows");
+  tbody.innerHTML = "";
+  (r.switches || []).forEach((sw, i) => {
+    const tr = document.createElement("tr");
+    const at = sw.time_ms;
+    const cells = [String(i + 1), `${at}（${new Date(at).toISOString()}）`,
+                   null, sw.request_id];
+    cells.forEach((text, col) => {
+      const td = document.createElement("td");
+      if (col === 2) {
+        const span = document.createElement("span");
+        span.className = "state " + sw.state;
+        span.textContent = (STATE_NAMES[sw.state] || sw.state) + `（${sw.state}）`;
+        td.appendChild(span);
+      } else {
+        td.textContent = text;
+      }
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  });
+  const shown = (r.switches || []).length;
+  if (!shown) {
+    $("rp-switch-note").textContent = "全程没有发生状态切换。";
+  } else if (r.switches_truncated) {
+    $("rp-switch-note").textContent = `共 ${fmt(r.switch_count)} 次切换，上表只列最早 ${shown} 次。`;
+  } else {
+    $("rp-switch-note").textContent = `共 ${fmt(r.switch_count)} 次切换，已全部列出。`;
+  }
+  $("replay-result").classList.remove("hidden");
+}
+
+async function pollReplay() {
+  let s;
+  try { s = await (await fetch("/replay.json")).json(); }
+  catch (e) { return; }
+  if (!s || s.generation !== shownGeneration) return;   // 旧代次，丢弃
+  renderReplay(s);
+  if (s.status !== "running") {
+    if (replayPollTimer) { clearInterval(replayPollTimer); replayPollTimer = null; }
+    $("replay-btn").disabled = false;
+  }
+}
 
 async function poll() {
   let s;
@@ -168,6 +295,24 @@ async function poll() {
   $("limits-card").classList.toggle("hidden", !active);
   $("reset-card").classList.toggle("hidden", s.status === "idle");
   $("result-card").classList.toggle("hidden", s.status !== "done");
+  $("replay-card").classList.toggle("hidden", s.status !== "done");
+
+  // 排序代次变化（受理新上传 / 重置）后，旧回放结果即使晚到也不显示。
+  // 页面刷新后若当前仍有一份回放结果，则认领服务端当前代次并重新拉取。
+  if (s.status === "idle") {
+    clearReplayView();
+    if (replayPollTimer) { clearInterval(replayPollTimer); replayPollTimer = null; }
+    $("replay-btn").disabled = false;
+  } else if (shownGeneration === 0) {
+    shownGeneration = s.replay_generation;
+    pollReplay();
+  } else if (s.replay_generation !== shownGeneration) {
+    clearReplayView();
+    if (replayPollTimer) { clearInterval(replayPollTimer); replayPollTimer = null; }
+    $("replay-btn").disabled = false;
+    shownGeneration = s.replay_generation;   // 认领当前代次
+    pollReplay();
+  }
   if (active) {
     document.querySelector("#limits-form [name=mem_limit]").placeholder = s.mem_limit;
     document.querySelector("#limits-form [name=byte_limit]").placeholder = s.byte_limit;
@@ -184,10 +329,32 @@ async function poll() {
 $("upload-form").addEventListener("submit", async e => {
   e.preventDefault();
   $("upload-error").textContent = "";
+  // 受理新上传后旧回放作废；先丢掉页面上的旧结果
+  clearReplayView();
+  if (replayPollTimer) { clearInterval(replayPollTimer); replayPollTimer = null; }
   const r = await fetch("/upload", {method: "POST", body: new FormData(e.target)});
   const j = await r.json();
   if (!r.ok) $("upload-error").textContent = j.error || "上传失败";
   poll();
+});
+
+$("replay-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("replay-error").textContent = "";
+  $("replay-btn").disabled = true;
+  const r = await fetch("/replay", {method: "POST", body: new FormData(e.target)});
+  const j = await r.json();
+  if (!r.ok) {
+    $("replay-error").textContent = j.error || "回放失败";
+    $("replay-btn").disabled = false;
+    return;
+  }
+  shownGeneration = j.generation;   // 只认这一代的结果
+  $("replay-result").classList.add("hidden");
+  $("replay-running").hidden = false;
+  if (replayPollTimer) clearInterval(replayPollTimer);
+  replayPollTimer = setInterval(pollReplay, 800);
+  pollReplay();
 });
 
 $("limits-form").addEventListener("submit", async e => {
@@ -202,6 +369,8 @@ $("limits-form").addEventListener("submit", async e => {
 
 $("reset-form").addEventListener("submit", async e => {
   e.preventDefault();
+  clearReplayView();
+  if (replayPollTimer) { clearInterval(replayPollTimer); replayPollTimer = null; }
   await fetch("/reset", {method: "POST"});
   poll();
 });

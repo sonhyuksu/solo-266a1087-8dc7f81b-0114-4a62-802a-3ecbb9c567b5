@@ -1,4 +1,5 @@
-"""Flask 网页：把乱序请求日志 CSV 排成按 UTC 毫秒时间戳有序的时间线。
+"""Flask 网页：把乱序请求日志 CSV 排成按 UTC 毫秒时间戳有序的时间线，
+并在排好的时间线上离线回放一套熔断参数。
 
 - 一次只排一份上传的 CSV（已有任务进行中时拒绝新上传）。
 - 页面可设：内存中同时保留的记录条数、工作文件总字节数；排序与归并都不超限。
@@ -6,6 +7,9 @@
 - 空间不足时任务暂停并显示实际占用；调高字节上限后自动继续，
   已写完且仍需要的有序分段直接复用。
 - 整份排完才开放下载。
+- 回放读取当前已排好的 result.csv，不改动它，因此参数 / CSV 不合要求时
+  原时间线仍可下载。回放使用排序任务的内存记录条数上限，结果只留在内存中。
+- 重置或受理新上传会推进“回放代次”，旧回放即使晚到也不会再返回给页面。
 
 单进程设计（任务状态在内存中），用 docker compose 一键启动。
 """
@@ -17,6 +21,8 @@ import threading
 
 from flask import Flask, jsonify, render_template, request, send_file
 
+from replay import (ReplayInputError, ReplayJob, inspect_csv,
+                    STATUS_RUNNING as REPLAY_RUNNING)
 from sorter import (MIN_MEM_LIMIT, STATUS_DONE, STATUS_PAUSED, STATUS_RUNNING,
                     SortJob)
 
@@ -25,14 +31,20 @@ DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE_DIR, "data"))
 UPLOAD_DIR = os.path.join(DATA_DIR, "upload")   # 原始 CSV，单独存放，不计入工作文件
 WORK_DIR = os.path.join(DATA_DIR, "work")       # 工作文件：有序分段 + 待发布结果
 RESULT_PATH = os.path.join(WORK_DIR, "result.csv")
+REPLAY_DIR = os.path.join(DATA_DIR, "replay")   # 回放期间的外存临时文件
 
 MAX_MEM_LIMIT = 10_000_000
+DEFAULT_REPLAY_MEM_LIMIT = 10_000   # 仅用于没有排序任务的内存记录条数上限兜底
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 * 1024 * 1024  # 上传最大 2 GiB
 
 _job_lock = threading.Lock()
 _current_job = None
+
+_replay_lock = threading.Lock()
+_replay_job = None
+_replay_generation = 0   # 重置 / 受理新上传后自增，用来丢弃晚到的旧回放结果
 
 
 def parse_bytes(text):
@@ -60,9 +72,27 @@ def dir_size(path):
 
 
 def clean_data():
-    for d in (UPLOAD_DIR, WORK_DIR):
+    for d in (UPLOAD_DIR, WORK_DIR, REPLAY_DIR):
         shutil.rmtree(d, ignore_errors=True)
         os.makedirs(d, exist_ok=True)
+
+
+def _stop_replay_locked():
+    """在持有 _replay_lock 时中止当前回放，并让它的结果永远失效。"""
+    global _replay_job, _replay_generation
+    job = _replay_job
+    _replay_job = None
+    _replay_generation += 1
+    if job is not None and job.status == REPLAY_RUNNING:
+        job.abort()
+    return job
+
+
+def _parse_positive_int(value):
+    s = (value or "").strip()
+    if not re.fullmatch(r"[+-]?\d+", s):
+        raise ValueError
+    return int(s, 10)
 
 
 @app.get("/")
@@ -95,7 +125,14 @@ def upload():
         has_header = request.form.get("has_header") == "on"
         ts_spec = request.form.get("ts_col") or ""
 
-        clean_data()
+        # 受理新上传：旧回放立即作废，晚到的结果不会再显示
+        with _replay_lock:
+            old_replay = _stop_replay_locked()
+        if old_replay is not None and old_replay.thread is not None:
+            old_replay.thread.join(timeout=10)
+        for d in (WORK_DIR, REPLAY_DIR, UPLOAD_DIR):
+            shutil.rmtree(d, ignore_errors=True)
+            os.makedirs(d, exist_ok=True)
         upload_path = os.path.join(UPLOAD_DIR, "input.csv")
         f.save(upload_path)
 
@@ -137,26 +174,104 @@ def settings():
 
 @app.post("/reset")
 def reset():
-    """中止当前任务并清空上传区与工作区。"""
+    """中止排序与回放并清空上传区、工作区与回放临时区。"""
     global _current_job
     with _job_lock:
         job = _current_job
         if job and job.status in (STATUS_RUNNING, STATUS_PAUSED):
             job.abort()
             job.thread.join(timeout=10)
+    with _replay_lock:
+        replay_job = _stop_replay_locked()
+    if replay_job is not None and replay_job.thread is not None:
+        replay_job.thread.join(timeout=10)
+    with _job_lock:
         clean_data()
         _current_job = None
-        return jsonify(ok=True)
+    return jsonify(ok=True)
+
+
+def _start_replay_locked(threshold, cooldown_ms):
+    """在持有 _job_lock 时作废旧回放并发起新一代回放；返回 (job, generation)。"""
+    global _replay_job
+    with _replay_lock:
+        old = _stop_replay_locked()
+        generation = _replay_generation
+        job = ReplayJob(csv_path=RESULT_PATH,
+                        work_dir=os.path.join(REPLAY_DIR, "job_%d" % generation),
+                        timeout_threshold=threshold, cooldown_ms=cooldown_ms,
+                        mem_limit=_current_job.mem_limit, generation=generation)
+        _replay_job = job
+    return old, job, generation
+
+
+@app.post("/replay")
+def start_replay():
+    """在已完成的时间线上按给定熔断参数回放。"""
+    try:
+        threshold = _parse_positive_int(request.form.get("timeout_threshold"))
+        if threshold < 1:
+            raise ValueError
+    except ValueError:
+        return jsonify(error="连续超时阈值需为正整数"), 400
+    try:
+        cooldown_ms = _parse_positive_int(request.form.get("cooldown_ms"))
+        if cooldown_ms < 0:
+            raise ValueError
+    except ValueError:
+        return jsonify(error="冷却毫秒数需为非负整数"), 400
+
+    with _job_lock:
+        sorter_job = _current_job
+        if not (sorter_job is not None and sorter_job.status == STATUS_DONE
+                and os.path.exists(RESULT_PATH)):
+            return jsonify(error="时间线尚未排完，请先完成一次排序"), 409
+        try:
+            inspect_csv(RESULT_PATH)
+        except ReplayInputError as exc:
+            return jsonify(error=str(exc)), 400
+        old, job, generation = _start_replay_locked(threshold, cooldown_ms)
+    if old is not None and old.thread is not None:
+        old.thread.join(timeout=10)
+    job.start()
+    return jsonify(ok=True, generation=generation)
+
+
+@app.get("/replay.json")
+def replay_status():
+    """回放状态与结果；旧一代（重置 / 新上传之前发起）的结果一律不返回。"""
+    with _replay_lock:
+        job = _replay_job
+        generation = _replay_generation
+    if job is None:
+        return jsonify(status="idle", generation=generation)
+    snap = job.snapshot()
+    if job.generation != generation:
+        return jsonify(status="idle", generation=generation)
+    snap["generation"] = generation
+    return jsonify(snap)
+
+
+def _replay_meta():
+    with _replay_lock:
+        return _replay_generation, _replay_job is not None
 
 
 @app.get("/status.json")
 def status():
     job = _current_job
     if not job:
-        return jsonify(status="idle")
+        generation, replay_active = _replay_meta()
+        return jsonify(status="idle", replay_generation=generation,
+                       replay_active=replay_active)
     snap = job.snapshot()
     snap["used_actual"] = dir_size(WORK_DIR)  # 磁盘上的实际占用
     snap["can_download"] = job.status == STATUS_DONE
+    with _replay_lock:
+        replay_generation = _replay_generation
+        replay_active = _replay_job is not None
+    snap["replay_generation"] = replay_generation
+    snap["replay_active"] = replay_active
     return jsonify(snap)
 
 
