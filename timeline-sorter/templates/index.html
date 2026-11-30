@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>请求日志时间线整理</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+         margin: 0; background: #f4f6f8; color: #1f2933; }
+  main { max-width: 880px; margin: 24px auto; padding: 0 16px 48px; }
+  h1 { font-size: 22px; margin: 8px 0 4px; }
+  h2 { font-size: 16px; margin: 0 0 12px; }
+  .muted { color: #6b7280; font-size: 13px; }
+  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 10px;
+          padding: 16px 18px; margin-top: 16px; }
+  .badge { display: inline-block; padding: 3px 12px; border-radius: 999px;
+           font-size: 13px; font-weight: 600; background: #e5e7eb; }
+  .badge.running { background: #dbeafe; color: #1d4ed8; }
+  .badge.paused  { background: #fef3c7; color: #b45309; }
+  .badge.done    { background: #d1fae5; color: #047857; }
+  .badge.error   { background: #fee2e2; color: #b91c1c; }
+  table.kv { border-collapse: collapse; margin-top: 10px; font-size: 14px; }
+  table.kv td { padding: 3px 18px 3px 0; }
+  table.kv td:first-child { color: #6b7280; white-space: nowrap; }
+  .bar { height: 10px; background: #eef2f7; border-radius: 6px; overflow: hidden; margin-top: 6px; }
+  .bar > div { height: 100%; background: #3b82f6; width: 0; transition: width .3s; }
+  .bar.full > div { background: #f59e0b; }
+  .msg { margin-top: 10px; padding: 10px 12px; border-radius: 8px; font-size: 13px; display: none; }
+  .msg.warn { display: block; background: #fffbeb; border: 1px solid #fcd34d; color: #92400e; }
+  .msg.err  { display: block; background: #fef2f2; border: 1px solid #fca5a5; color: #991b1b; }
+  form .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  label { display: flex; flex-direction: column; font-size: 13px; color: #374151; gap: 4px; }
+  label.inline { flex-direction: row; align-items: center; gap: 6px; }
+  input[type=text], input[type=file] { padding: 7px 9px; border: 1px solid #d1d5db;
+          border-radius: 7px; font-size: 14px; background: #fff; }
+  button { padding: 8px 16px; border: 0; border-radius: 7px; background: #2563eb;
+           color: #fff; font-size: 14px; cursor: pointer; }
+  button.ghost { background: #e5e7eb; color: #111827; }
+  button.danger { background: #dc2626; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  pre { background: #0f172a; color: #e2e8f0; padding: 12px; border-radius: 8px;
+        overflow: auto; font-size: 12px; max-height: 320px; }
+  .err-text { color: #b91c1c; font-size: 13px; margin-top: 8px; min-height: 1em; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>请求日志时间线整理</h1>
+  <p class="muted">上传一份乱序的请求日志 CSV，按 UTC 毫秒时间戳排序（同一毫秒的记录沿用原顺序）。
+     排序与归并均为外存算法：内存中同时保留的记录条数、工作文件总字节数都不超过下面设的限制；
+     待发布的结果也算工作文件，原始 CSV 单独存放不计入。整份排完才开放下载。</p>
+
+  <div class="card" id="status-card">
+    <h2>任务状态 <span id="badge" class="badge">空闲</span></h2>
+    <table class="kv">
+      <tr><td>阶段</td><td id="phase">—</td></tr>
+      <tr><td>已读入记录</td><td id="rows-in">—</td></tr>
+      <tr><td>有序分段</td><td id="runs">—</td></tr>
+      <tr><td>归并轮次 / 已归并记录</td><td id="merge">—</td></tr>
+      <tr><td>内存记录条数上限</td><td id="mem-limit">—</td></tr>
+      <tr><td>工作文件实际占用 / 上限</td><td id="space">—</td></tr>
+    </table>
+    <div class="bar" id="space-bar"><div></div></div>
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <div class="card" id="upload-card">
+    <h2>1. 上传 CSV 并开始排序</h2>
+    <form id="upload-form">
+      <div class="row">
+        <label>CSV 文件<input type="file" name="file" accept=".csv,text/csv" required></label>
+        <label class="inline"><input type="checkbox" name="has_header" checked> 含表头</label>
+        <label>时间戳列<input type="text" name="ts_col" placeholder="表头名或 0 起始序号，留空自动" size="22"></label>
+      </div>
+      <div class="row" style="margin-top:10px">
+        <label>内存记录条数上限<input type="text" name="mem_limit" value="10000" size="12"></label>
+        <label>工作文件字节上限<input type="text" name="byte_limit" value="64M" size="12"></label>
+        <button type="submit" id="upload-btn">开始排序</button>
+      </div>
+    </form>
+    <div class="err-text" id="upload-error"></div>
+  </div>
+
+  <div class="card hidden" id="limits-card">
+    <h2>2. 调整限制（排序中可改）</h2>
+    <form id="limits-form">
+      <div class="row">
+        <label>内存记录条数上限<input type="text" name="mem_limit" size="12"></label>
+        <label>工作文件字节上限<input type="text" name="byte_limit" size="12"></label>
+        <button type="submit">更新限制</button>
+      </div>
+    </form>
+    <p class="muted">空间不足暂停时，把字节上限调高即可自动继续；已写完且仍需要的有序分段会被复用，不会重算。</p>
+    <div class="err-text" id="limits-error"></div>
+  </div>
+
+  <div class="card hidden" id="result-card">
+    <h2>3. 结果</h2>
+    <p><a href="/download"><button type="button">下载排序结果 CSV</button></a>
+       <span class="muted" id="result-name"></span></p>
+    <p class="muted">前 20 行预览：</p>
+    <pre id="preview">加载中…</pre>
+  </div>
+
+  <div class="card hidden" id="reset-card">
+    <form id="reset-form"><button type="submit" class="danger">中止 / 重置（清空上传区与工作区）</button></form>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const STATUS_NAMES = {idle:"空闲", running:"排序中", paused:"已暂停（空间不足）",
+                      done:"完成", error:"出错"};
+const PHASE_NAMES = {split:"读取分块", merge:"归并分段", done:"完成"};
+
+function human(n) {
+  if (n === null || n === undefined) return "—";
+  const u = ["B","KiB","MiB","GiB","TiB"]; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(1) : n) + " " + u[i];
+}
+function fmt(n) { return (n === null || n === undefined) ? "—" : n.toLocaleString("en-US"); }
+
+async function poll() {
+  let s;
+  try { s = await (await fetch("/status.json")).json(); }
+  catch (e) { return; }
+  const badge = $("badge");
+  badge.textContent = STATUS_NAMES[s.status] || s.status;
+  badge.className = "badge " + (s.status === "idle" ? "" : s.status);
+
+  const active = s.status === "running" || s.status === "paused";
+  $("phase").textContent = s.status === "idle" ? "—" : (PHASE_NAMES[s.phase] || s.phase);
+  $("rows-in").textContent = s.status === "idle" ? "—" : fmt(s.rows_in);
+  $("runs").textContent = s.status === "idle" ? "—"
+      : `已产生 ${fmt(s.runs_created)} 个，待归并 ${fmt(s.runs_left)} 个`;
+  $("merge").textContent = s.status === "idle" ? "—"
+      : `第 ${fmt(s.merge_pass)} 轮 / ${fmt(s.rows_out)} 条`;
+  $("mem-limit").textContent = s.status === "idle" ? "—" : fmt(s.mem_limit) + " 条";
+  $("space").textContent = s.status === "idle" ? "—"
+      : `${human(s.used_actual)} / ${human(s.byte_limit)}`;
+
+  const bar = $("space-bar");
+  if (s.status !== "idle" && s.byte_limit > 0) {
+    const pct = Math.min(100, 100 * (s.used_actual || 0) / s.byte_limit);
+    bar.firstElementChild.style.width = pct + "%";
+    bar.classList.toggle("full", pct > 90);
+  } else {
+    bar.firstElementChild.style.width = "0";
+    bar.classList.remove("full");
+  }
+
+  const msg = $("msg");
+  if (s.status === "paused") {
+    msg.className = "msg warn";
+    msg.textContent = "⏸ " + (s.message || "空间不足，已暂停");
+  } else if (s.status === "error") {
+    msg.className = "msg err";
+    msg.textContent = "✕ " + (s.message || "未知错误");
+  } else {
+    msg.className = "msg"; msg.textContent = "";
+  }
+
+  $("upload-btn").disabled = active;
+  $("limits-card").classList.toggle("hidden", !active);
+  $("reset-card").classList.toggle("hidden", s.status === "idle");
+  $("result-card").classList.toggle("hidden", s.status !== "done");
+  if (active) {
+    document.querySelector("#limits-form [name=mem_limit]").placeholder = s.mem_limit;
+    document.querySelector("#limits-form [name=byte_limit]").placeholder = s.byte_limit;
+  }
+  if (s.status === "done") {
+    $("result-name").textContent = "（原始文件：" + s.original_name + "）";
+    try {
+      const p = await (await fetch("/preview")).json();
+      $("preview").textContent = (p.lines || []).join("\n") || "（空结果）";
+    } catch (e) { $("preview").textContent = "预览加载失败"; }
+  }
+}
+
+$("upload-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("upload-error").textContent = "";
+  const r = await fetch("/upload", {method: "POST", body: new FormData(e.target)});
+  const j = await r.json();
+  if (!r.ok) $("upload-error").textContent = j.error || "上传失败";
+  poll();
+});
+
+$("limits-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  $("limits-error").textContent = "";
+  const r = await fetch("/settings", {method: "POST", body: new FormData(e.target)});
+  const j = await r.json();
+  if (!r.ok) $("limits-error").textContent = j.error || "更新失败";
+  else e.target.reset();
+  poll();
+});
+
+$("reset-form").addEventListener("submit", async e => {
+  e.preventDefault();
+  await fetch("/reset", {method: "POST"});
+  poll();
+});
+
+setInterval(poll, 1500);
+poll();
+</script>
+</body>
+</html>

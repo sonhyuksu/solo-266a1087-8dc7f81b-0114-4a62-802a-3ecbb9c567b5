@@ -1,0 +1,12 @@
+services:
+  sorter:
+    build: .
+    container_name: timeline-sorter
+    ports:
+      - "8000:8000"
+    volumes:
+      - sorter-data:/app/data   # upload/（原始 CSV）与 work/（工作文件）都在此卷下
+    restart: unless-stopped
+
+volumes:
+  sorter-data:
